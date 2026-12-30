@@ -1,0 +1,110 @@
+name: Publish verified CueBirch 0.1.1
+'on':
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cuebirch-publish-v0.1.1
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'mjbstc/cuebirch-downloads' && github.repository_id == '1517536212' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      ready: ${{ steps.probe.outputs.ready }}
+    steps:
+      - id: probe
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import {appendFileSync} from 'node:fs'
+          async function confirmed() {
+            const response = await fetch('https://cuebirch.362991818.xyz/api/v1/release-ready', {
+              method: 'GET', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
+              headers: {Accept: 'application/json', 'Cache-Control':'no-cache'},
+            })
+            if (response.status !== 200 || response.redirected ||
+                response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return false
+            const text = await response.text()
+            if (text.length>512 || (text.match(/:/g)||[]).length!==3) return false
+            const item = JSON.parse(text)
+            return item && item.code === 'ready' && item.version === '0.1.1' &&
+              item.sha256 === '93a265d3d3f6ccf76b8ffadd7a30a17b57ec796679976c47d38926ad2d4236eb' &&
+              Object.keys(item).length === 3
+          }
+          // 首轮不携带任何凭据。已有正式版本时不再启动写入作业。
+          if (await confirmed()) {
+            const published = await fetch('https://api.github.com/repos/mjbstc/cuebirch-downloads/releases/tags/v0.1.1', {
+              redirect: 'error', cache:'no-store', signal: AbortSignal.timeout(15000),
+              headers: {'User-Agent':'CueBirch-release-check',Accept:'application/vnd.github+json'},
+            })
+            if (published.status === 404) appendFileSync(process.env.GITHUB_OUTPUT, 'ready=yes\n')
+            else if (published.status !== 200) throw Error('Cannot establish release status')
+          }
+          NODE
+  publish:
+    needs: verify
+    if: needs.verify.outputs.ready == 'yes' && github.repository == 'mjbstc/cuebirch-downloads' && github.repository_id == '1517536212' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the pinned draft only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          async function confirmed() {
+            const response = await fetch('https://cuebirch.362991818.xyz/api/v1/release-ready', {
+              method: 'GET', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
+              headers: {Accept: 'application/json', 'Cache-Control':'no-cache'},
+            })
+            if (response.status !== 200 || response.redirected ||
+                response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return false
+            const text = await response.text()
+            if (text.length>512 || (text.match(/:/g)||[]).length!==3) return false
+            const item = JSON.parse(text)
+            return item && item.code === 'ready' && item.version === '0.1.1' &&
+              item.sha256 === '93a265d3d3f6ccf76b8ffadd7a30a17b57ec796679976c47d38926ad2d4236eb' &&
+              Object.keys(item).length === 3
+          }
+          // 只读回并发布预置的唯一草稿。不创建标签、不上传文件、不运行仓库代码。
+          const expected = [
+            [969199648,'CueBirch_0.1.1_x64-setup.exe',397449075,'93a265d3d3f6ccf76b8ffadd7a30a17b57ec796679976c47d38926ad2d4236eb'],
+            [969199633,'CueBirch_0.1.1_corresponding-source.zip',93267349,'ccd29197be58d5d9bd4e0874166626855e2f4e693fc941e522c5221435e57ba2'],
+            [969199649,'SHA256SUMS.txt',203,'7b1c121a59f724758c423df7bb4e8928f7c040c26bc2ca7f4ac93acae89baec5'],
+          ]
+          const release = '/releases/503385354'
+          async function api(path, publish = false) {
+            if (!process.env.GH_TOKEN || (publish && path !== release)) throw Error('Invalid repository operation')
+            const response = await fetch('https://api.github.com/repos/mjbstc/cuebirch-downloads' + path, {
+              method: publish ? 'PATCH' : 'GET', redirect: 'error', cache: 'no-store',
+              signal: AbortSignal.timeout(15000),
+              headers: {Authorization:'Bearer '+process.env.GH_TOKEN, Accept:'application/vnd.github+json',
+                'User-Agent':'CueBirch-release', 'Content-Type':'application/json'},
+              body: publish ? JSON.stringify({draft:false}) : undefined,
+            })
+            if (response.status !== 200 || response.redirected) throw Error('Repository request failed')
+            return response.json()
+          }
+          const repo = await api('')
+          if (repo.id !== 1517536212 || repo.full_name !== 'mjbstc/cuebirch-downloads' ||
+              repo.private !== false || repo.visibility !== 'public' || repo.default_branch !== 'main') throw Error('Repository mismatch')
+          const draft = await api(release)
+          if (draft.id !== 503385354 || draft.tag_name !== 'v0.1.1' || draft.target_commitish !== 'main' ||
+              draft.prerelease !== false || !Array.isArray(draft.assets) || draft.assets.length !== 3 ||
+              !expected.every(([id,name,size,digest])=>draft.assets.some(asset =>
+                asset.id===id && asset.name===name && asset.size===size && asset.state==='uploaded' &&
+                asset.digest==='sha256:'+digest))) throw Error('Release mismatch')
+          // 第二次读取实时信号。退出、错误或状态变化时不写入。
+          if (draft.draft === true && await confirmed()) {
+            const result = await api(release,true)
+            if (result.id !== 503385354 || result.draft !== false || result.tag_name !== 'v0.1.1') throw Error('Check existing release')
+            console.log('CueBirch v0.1.1 published')
+          }
+          NODE
+
